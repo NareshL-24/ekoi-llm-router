@@ -19,6 +19,7 @@ from config import settings
 from models_catalog import get_default_model, get_model
 from scheduler import scheduler
 from vllm_controller import vllm_controller
+from sglang_controller import sglang_controller
 
 logger = logging.getLogger(__name__)
 
@@ -119,15 +120,19 @@ async def chat_ollama(request: OllamaChatRequest):
     default_entry = get_default_model("llm")
     fallback_id = default_entry.id if default_entry else ""
     target_model = (request.model or fallback_id).strip()
-    model_entry = get_model(target_model)
-    if not model_entry or model_entry.type != "llm":
+    model_entry = get_model(target_model) if target_model.lower() not in ("auto", "automatic") else get_default_model("llm")
+    if target_model.lower() not in ("auto", "automatic") and (not model_entry or model_entry.type != "llm"):
         raise HTTPException(
             status_code=404,
             detail=f"Model '{target_model}' not found or is not a text generation LLM.",
         )
 
-    # Acquire sequential slot (will wait in queue if another model is loaded)
-    await scheduler.acquire_slot(target_model)
+    prompt_tokens = max(1, sum(len(m.content) // 4 for m in request.messages))
+    max_tokens = int(request.options.get("num_predict", 256)) if request.options else 256
+    try:
+        target_model = await scheduler.acquire_slot(target_model, prompt_tokens=prompt_tokens, max_tokens=max_tokens)
+    except (TimeoutError, RuntimeError) as exc:
+        raise HTTPException(status_code=503, detail=str(exc))
 
     if settings.MOCK_MODE:
         if request.stream:
@@ -157,7 +162,7 @@ async def chat_ollama(request: OllamaChatRequest):
 
     # Forward to internal vLLM instance
     openai_payload = _build_openai_payload_from_ollama(request, target_model)
-    vllm_url = f"{vllm_controller.base_url}/v1/chat/completions"
+    vllm_url = f"{sglang_controller.base_url(target_model)}/v1/chat/completions"
 
     if request.stream:
         try:
@@ -227,15 +232,27 @@ async def chat_openai(request: Request):
     target_model = (body.get("model") or fallback_id).strip()
     is_stream = bool(body.get("stream", False))
 
-    model_entry = get_model(target_model)
-    if not model_entry or model_entry.type != "llm":
+    model_entry = get_model(target_model) if target_model.lower() not in ("auto", "automatic") else get_default_model("llm")
+    if target_model.lower() not in ("auto", "automatic") and (not model_entry or model_entry.type != "llm"):
         raise HTTPException(
             status_code=404,
             detail=f"Model '{target_model}' not found or is not a text generation LLM.",
         )
 
-    # Acquire sequential slot (will wait in queue if another model is loaded)
-    await scheduler.acquire_slot(target_model)
+    prompt_tokens = scheduler.estimate_prompt_tokens(body)
+    max_tokens = int(body.get("max_tokens") or body.get("max_completion_tokens") or 256)
+    task_type = str(body.pop("task_type", "general"))
+    try:
+        target_model = await scheduler.acquire_slot(
+            target_model,
+            prompt_tokens=prompt_tokens,
+            max_tokens=max_tokens,
+            task_type=task_type,
+        )
+    except (TimeoutError, RuntimeError) as exc:
+        raise HTTPException(status_code=503, detail=str(exc))
+
+    body["model"] = target_model
 
     if settings.MOCK_MODE:
         if is_stream:
@@ -280,7 +297,7 @@ async def chat_openai(request: Request):
         finally:
             await scheduler.release_slot(target_model)
 
-    vllm_url = f"{vllm_controller.base_url}/v1/chat/completions"
+    vllm_url = f"{sglang_controller.base_url(target_model)}/v1/chat/completions"
 
     if is_stream:
         try:

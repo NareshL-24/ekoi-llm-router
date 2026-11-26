@@ -15,6 +15,7 @@ from typing import Dict, List, Optional
 from config import settings
 from models_catalog import get_model
 from vllm_controller import vllm_controller
+from sglang_controller import sglang_controller, get_gpu_memory_info
 
 logger = logging.getLogger(__name__)
 
@@ -24,231 +25,241 @@ class QueuedRequest:
     model_id: str
     future: asyncio.Future
     enqueued_at: float = field(default_factory=time.time)
+    priority: int = 0
+    prompt_tokens: int = 1
+    max_tokens: int = 256
 
 
-class SequentialScheduler:
+class ParallelScheduler:
+    """Admission-controlled, multi-worker scheduler. Keeps workers resident."""
+
     def __init__(self):
-        self._active_requests: int = 0
         self._queue: List[QueuedRequest] = []
         self._lock = asyncio.Lock()
-        self._idle_task: Optional[asyncio.Task] = None
-        self._idle_started_at: Optional[float] = None
-        self._is_switching: bool = False
-
-    @property
-    def active_model(self) -> Optional[str]:
-        return vllm_controller.current_model_id
+        self._active: Dict[str, int] = {}
+        self._pinned: set[str] = set()
+        self._last_used: Dict[str, float] = {}
+        self._total_tokens: int = 0
 
     @property
     def active_request_count(self) -> int:
-        return self._active_requests
+        return sum(self._active.values())
 
     @property
     def queued_request_count(self) -> int:
         return len(self._queue)
 
-    def get_status(self) -> dict:
-        timer_active = bool(self._idle_task and not self._idle_task.done() and vllm_controller.is_running)
-        idle_remaining = None
-        if timer_active and self._idle_started_at is not None and settings.IDLE_UNLOAD_TIMEOUT > 0:
-            elapsed = time.time() - self._idle_started_at
-            idle_remaining = max(0, int(settings.IDLE_UNLOAD_TIMEOUT - elapsed))
+    def select_model(self, task_type: str = "general", prompt_tokens: int = 0, max_tokens: int = 256) -> Optional[str]:
+        registry = __import__("models_catalog", fromlist=["registry"]).registry
+        candidates = [m for m in registry.get_all_entries() if m.enabled and m.type == "llm" and not m.pull]
+        if not candidates:
+            candidates = [m for m in registry.get_all_entries() if m.enabled and m.type == "llm"]
+        if not candidates:
+            return None
 
-        return {
-            "active_model": self.active_model,
-            "is_vllm_running": vllm_controller.is_running,
-            "active_requests": self._active_requests,
-            "queued_requests": len(self._queue),
-            "is_switching": self._is_switching,
-            "idle_timeout_seconds": settings.IDLE_UNLOAD_TIMEOUT,
-            "idle_timer_active": timer_active,
-            "idle_seconds_remaining": idle_remaining,
-        }
+        task = (task_type or "general").lower()
+        complex_task = any(k in task for k in ("code", "technical", "engineering", "reasoning", "complex", "architecture"))
+        long_context = prompt_tokens + max_tokens > 12000
 
-    def _cancel_idle_timer(self):
-        if self._idle_task and not self._idle_task.done():
-            self._idle_task.cancel()
-            self._idle_task = None
-        self._idle_started_at = None
+        scored = []
+        for m in candidates:
+            size = {"1B": 1, "3B": 3, "7B": 7, "8B": 8, "14B": 14}.get(m.size, 7)
+            score = 0
+            if sglang_controller.is_loaded(m.id):
+                score += 500
+            if m.id in self._pinned:
+                score += 100
+            quant = (m.quantization or "").upper()
+            if "AWQ" in quant or "INT4" in quant:
+                score += 30
 
-    async def unload(self) -> None:
-        """Explicitly cancel idle countdown and unload active model from GPU."""
+            if long_context:
+                score += 80 if size >= 14 else (50 if size >= 7 else 10)
+            elif complex_task:
+                score += 80 if size >= 14 else (50 if size >= 7 else 10)
+            else:
+                default = registry.get_default_model("llm")
+                if default and m.id == default.id:
+                    score += 100
+                else:
+                    score += 30 if size == 7 else (20 if size == 3 else -abs(size - 7) * 5)
+
+            if m.path and not __import__("os").path.exists(m.path):
+                score -= 1000
+            scored.append((score, m.id))
+
+        scored.sort(reverse=True)
+        return scored[0][1]
+
+    def estimate_prompt_tokens(self, body: dict) -> int:
+        text_parts = []
+        messages = body.get("messages", [])
+        for msg in messages:
+            content = msg.get("content", "") if isinstance(msg, dict) else getattr(msg, "content", "")
+            if isinstance(content, str):
+                text_parts.append(content)
+        return max(1, sum(len(p) // 4 for p in text_parts))
+
+    async def acquire_slot(self, requested_model_id: Optional[str] = None, prompt_tokens: int = 1, max_tokens: int = 256, task_type: str = "general", priority: int = 0, timeout: Optional[float] = None) -> str:
+        model_id = requested_model_id
+        if not model_id or model_id.lower() in ("auto", "automatic"):
+            model_id = self.select_model(task_type, prompt_tokens, max_tokens)
+        model = get_model(model_id)
+        if not model or model.type != "llm":
+            raise ValueError(f"Model '{model_id}' is not registered or is not an LLM")
+
         async with self._lock:
-            self._cancel_idle_timer()
-            await vllm_controller.stop()
+            if settings.MOCK_MODE:
+                if not sglang_controller.is_loaded(model.id):
+                    loaded = await sglang_controller.load(
+                        model,
+                        prompt_tokens,
+                        max_tokens,
+                        reserve_active=True,
+                        pinned=model.id in self._pinned,
+                    )
+                    if not loaded:
+                        raise RuntimeError(sglang_controller.last_errors.get(model.id, "Unable to load model"))
+                else:
+                    await sglang_controller.acquire_worker(model.id)
+                self._active[model.id] = self._active.get(model.id, 0) + 1
+                return model.id
 
-    def _start_idle_timer(self):
-        self._cancel_idle_timer()
-        if settings.IDLE_UNLOAD_TIMEOUT > 0:
-            self._idle_started_at = time.time()
-            self._idle_task = asyncio.create_task(self._idle_worker())
+            if sglang_controller.is_loaded(model.id):
+                if await sglang_controller.acquire_worker(model.id):
+                    self._active[model.id] = self._active.get(model.id, 0) + 1
+                    self._last_used[model.id] = time.time()
+                    return model.id
 
-    async def _idle_worker(self):
-        try:
-            logger.info("Starting idle timer (%ds) for model '%s'", settings.IDLE_UNLOAD_TIMEOUT, self.active_model)
-            await asyncio.sleep(settings.IDLE_UNLOAD_TIMEOUT)
-            async with self._lock:
-                if self._active_requests == 0 and len(self._queue) == 0:
-                    logger.info("Idle timeout reached (%ds). Unloading model '%s' from GPU.", settings.IDLE_UNLOAD_TIMEOUT, self.active_model)
-                    await vllm_controller.stop()
-        except asyncio.CancelledError:
-            pass
-        finally:
-            self._idle_started_at = None
-
-    async def acquire_slot(self, requested_model_id: str) -> None:
-        """
-        Request inference execution slot.
-        If the model is already running, grants immediate concurrency.
-        Otherwise, queues request and initiates sequential model switch.
-        """
-        model_entry = get_model(requested_model_id)
-        if not model_entry:
-            raise ValueError(f"Model '{requested_model_id}' is not registered in models catalog.")
-
-        async with self._lock:
-            self._cancel_idle_timer()
-
-            # Fast path: requested model is already running and ready, and no switch is happening
-            if (
-                vllm_controller.is_running
-                and self.active_model == requested_model_id
-                and not self._is_switching
-                and len(self._queue) == 0
-            ):
-                self._active_requests += 1
-                logger.info(
-                    "Granted concurrent slot for active model '%s' (active: %d)",
-                    requested_model_id,
-                    self._active_requests,
-                )
-                return
-
-            # Otherwise, must queue
-            loop = asyncio.get_running_loop()
-            future = loop.create_future()
-            queued = QueuedRequest(model_id=requested_model_id, future=future)
-            self._queue.append(queued)
-
-            logger.info(
-                "Enqueued request for model '%s' (queue depth: %d, active: %d on '%s')",
-                requested_model_id,
-                len(self._queue),
-                self._active_requests,
-                self.active_model,
-            )
-
-            # Trigger scheduler pump
+            future = asyncio.get_running_loop().create_future()
+            self._queue.append(QueuedRequest(
+                model_id=model.id,
+                future=future,
+                priority=priority,
+                prompt_tokens=prompt_tokens,
+                max_tokens=max_tokens,
+            ))
             asyncio.create_task(self._pump_queue())
 
-        # Wait for the future to be resolved when slot is granted
-        await future
-
-    async def release_slot(self, model_id: str) -> None:
-        """Called when an inference request completes."""
-        async with self._lock:
-            self._active_requests = max(0, self._active_requests - 1)
-            logger.info(
-                "Released slot for model '%s' (active remaining: %d, queued: %d)",
-                model_id,
-                self._active_requests,
-                len(self._queue),
-            )
-
-            if self._active_requests == 0:
-                if len(self._queue) > 0:
-                    # Pump queue to switch or dispatch
-                    asyncio.create_task(self._pump_queue())
-                else:
-                    # No active requests and empty queue -> start idle countdown
-                    self._start_idle_timer()
-
-    async def _pump_queue(self) -> None:
-        """Processes queued requests, performing model switching when active requests drain."""
-        async with self._lock:
-            if self._is_switching or len(self._queue) == 0:
-                return
-
-            # Check if there are queued requests that match the currently loaded model
-            if vllm_controller.is_running and self.active_model is not None:
-                same_model_requests = [q for q in self._queue if q.model_id == self.active_model]
-                if same_model_requests:
-                    # Dispatch same-model requests immediately
-                    for q in same_model_requests:
-                        self._queue.remove(q)
-                        self._active_requests += 1
-                        if not q.future.done():
-                            q.future.set_result(True)
-                    logger.info("Dispatched %d queued requests to active model '%s'", len(same_model_requests), self.active_model)
-                    return
-
-            # If requests are still active on current model, wait for them to finish
-            if self._active_requests > 0:
-                logger.info(
-                    "Waiting for %d active requests on '%s' to complete before switching...",
-                    self._active_requests,
-                    self.active_model,
-                )
-                return
-
-            # Active requests are 0. Select next model using FIFO + same-model grouping
-            self._is_switching = True
-
-        # Perform switch outside main lock to allow status queries, but guarded by _is_switching
-        target_model_id = None
-        target_requests: List[QueuedRequest] = []
         try:
+            await asyncio.wait_for(future, timeout or settings.QUEUE_TIMEOUT_SECONDS)
+            return model.id
+        except asyncio.TimeoutError:
             async with self._lock:
-                if len(self._queue) == 0:
-                    self._is_switching = False
-                    return
+                if future in [q.future for q in self._queue]:
+                    self._queue = [q for q in self._queue if q.future is not future]
+            raise TimeoutError(f"Timed out waiting for model '{model.id}'")
 
-                # Head of FIFO queue
-                head = self._queue[0]
-                target_model_id = head.model_id
+    async def release_slot(self, model_id: str):
+        async with self._lock:
+            self._active[model_id] = max(0, self._active.get(model_id, 0) - 1)
+            self._last_used[model_id] = time.time()
+            remaining = self._active[model_id]
+        await sglang_controller.release_worker(model_id, remaining)
+        asyncio.create_task(self._pump_queue())
 
-                # Group all queued requests for the same target model
-                target_requests = [q for q in self._queue if q.model_id == target_model_id]
-                for q in target_requests:
-                    self._queue.remove(q)
-
-            logger.info(
-                "Initiating model transition -> '%s' (batch size: %d, remaining queue: %d)",
-                target_model_id,
-                len(target_requests),
-                len(self._queue),
+    async def _pump_queue(self):
+        async with self._lock:
+            if not self._queue:
+                return
+            self._queue.sort(key=lambda q: (-q.priority, q.enqueued_at))
+            q = self._queue.pop(0)
+        model = get_model(q.model_id)
+        if not model:
+            q.future.set_exception(ValueError("Unknown model")); return
+        if sglang_controller.is_loaded(model.id):
+            acquired = await sglang_controller.acquire_worker(model.id)
+            if not acquired:
+                async with self._lock:
+                    self._queue.insert(0, q)
+                return
+        else:
+            success = await sglang_controller.load(
+                model,
+                prompt_tokens=q.prompt_tokens,
+                max_output_tokens=q.max_tokens,
+                reserve_active=True,
+                pinned=model.id in self._pinned,
             )
-
-            model_entry = get_model(target_model_id)
-            if not model_entry:
-                raise ValueError(f"Model entry for '{target_model_id}' not found")
-
-            # Start vLLM with the new model
-            success = await vllm_controller.start(model_entry)
             if not success:
-                err_detail = vllm_controller.last_error or "Check server console logs for details."
-                raise RuntimeError(f"Failed to initialize vLLM engine for model '{target_model_id}': {err_detail}")
+                error = sglang_controller.last_errors.get(model.id, "Failed to start SGLang worker")
+                if "all resident workers are active or pinned" in error or "maximum concurrent model-loading operations" in error:
+                    async with self._lock:
+                        self._queue.insert(0, q)
+                    return
+                q.future.set_exception(RuntimeError(error))
+                return
+        async with self._lock:
+            if q.future.done():
+                worker = sglang_controller.workers.get(model.id)
+                if worker:
+                    await sglang_controller.release_worker(model.id, worker.active_requests - 1)
+                return
+            self._active[model.id] = self._active.get(model.id, 0) + 1
+            self._last_used[model.id] = time.time()
+        if not q.future.done():
+            q.future.set_result(model.id)
+        if self._queue:
+            asyncio.create_task(self._pump_queue())
 
-            # Dispatch all requests for this target model
-            async with self._lock:
-                self._active_requests += len(target_requests)
-                for q in target_requests:
-                    if not q.future.done():
-                        q.future.set_result(True)
+    async def pin(self, model_id: str):
+        model = get_model(model_id)
+        if not model:
+            raise ValueError("Unknown model")
+        self._pinned.add(model_id)
+        await sglang_controller.set_pinned(model_id, True)
 
-            logger.info("Model '%s' successfully loaded and %d requests dispatched.", target_model_id, len(target_requests))
+    async def unpin(self, model_id: str):
+        self._pinned.discard(model_id)
+        await sglang_controller.set_pinned(model_id, False)
+        asyncio.create_task(self._pump_queue())
 
-        except Exception as exc:
-            logger.error("Error switching to model '%s': %s", target_model_id, exc)
-            for q in target_requests:
-                if not q.future.done():
-                    q.future.set_exception(exc)
-        finally:
-            async with self._lock:
-                self._is_switching = False
-                if self._active_requests == 0 and len(self._queue) > 0:
-                    asyncio.create_task(self._pump_queue())
+    async def unload(self, model_id: Optional[str] = None):
+        if model_id:
+            success = await sglang_controller.unload(model_id)
+            if success:
+                asyncio.create_task(self._pump_queue())
+            return success
+        for mid in list(sglang_controller.workers):
+            if mid not in self._pinned:
+                await sglang_controller.unload(mid)
+        asyncio.create_task(self._pump_queue())
+        return True
+
+    async def pump_queue(self):
+        await self._pump_queue()
+
+    def get_status(self) -> dict:
+        gpu = get_gpu_memory_info()
+        workers = {}
+        reserved = 0
+        for mid, w in sglang_controller.workers.items():
+            reserved += sglang_controller.reserved_mb.get(mid, w.weight_mb)
+            workers[mid] = {
+                "loaded": sglang_controller.is_loaded(mid),
+                "port": w.port,
+                "active_requests": w.active_requests,
+                "weight_mb": w.weight_mb,
+                "kv_cache_mb": w.kv_mb,
+                "pinned": w.pinned,
+                "unloading": w.unloading,
+                "last_used_at": w.last_used_at,
+            }
+        return {
+            "mode": "parallel",
+            "active_requests": self.active_request_count,
+            "queued_requests": len(self._queue),
+            "loaded_models": list(sglang_controller.workers),
+            "reserved_mb": reserved,
+            "pending_reserved_mb": sum(sglang_controller.pending_reserved_mb.values()),
+            "loading_models": sorted(sglang_controller.loading),
+            "workers": workers,
+            "gpu": gpu,
+            "queue_timeout_seconds": settings.QUEUE_TIMEOUT_SECONDS,
+            "lru_unload_enabled": settings.LRU_UNLOAD_ENABLED,
+            "recent_evictions": sglang_controller.evictions[-20:],
+        }
 
 
 # Global singleton instance
-scheduler = SequentialScheduler()
+scheduler = ParallelScheduler()

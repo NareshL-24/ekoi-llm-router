@@ -6,3 +6,5 @@ fastembed>=0.2.7
 pynvml>=11.5.0
 pyyaml>=6.0.1
 aiofiles>=23.2.1
+sglang>=0.5.0
+redis>=5.0.0

@@ -1,138 +1,80 @@
 # ekoi-llm-router
 
-Sequential vLLM Model Orchestration Gateway for serving local Safetensors quantized LLMs and HuggingFace embeddings on an RTX 5090 GPU server.
+VRAM-aware, multi-model SGLang inference gateway for local Safetensors checkpoints on NVIDIA GPUs.
 
-Drop-in compatible with both **Ollama** (`/chat`, `/api/chat`, `/api/embeddings`, `/api/tags`) and **OpenAI** (`/v1/chat/completions`, `/v1/embeddings`, `/v1/models`).
+## Architecture
 
----
+- Independent SGLang worker process per resident model
+- Concurrent generation across different models
+- Prompt/max-output KV-cache admission estimates
+- Real NVML GPU memory and utilization monitoring
+- Automatic task-based routing or explicit `model` selection
+- Priority queues, configurable queue timeout, pinned workers, optional LRU unloading
+- OpenAI-compatible `/v1/chat/completions`, streaming included
+- Ollama-compatible `/chat` and `/api/chat`
 
-## Architecture Highlights
+## Current catalog
 
-1. **Sequential Single-Model vLLM Worker**:
-   - Exactly one vLLM instance runs on GPU at a time (internal port `8001`).
-   - Multiple concurrent incoming requests for the *same* model are processed concurrently by vLLM.
-   - Incoming requests for a *different* model are queued. Active requests finish before the previous model is cleanly stopped and the new model loaded.
-   - Queued requests are clustered by model to prevent unnecessary model-switching thrashing.
-   - **Idle Auto-Unloading**: If no requests arrive for 5 minutes (`IDLE_UNLOAD_TIMEOUT=300`), the vLLM process is terminated to free 100% of GPU memory.
+`models.json` is the source of truth. It contains the locally available Qwen 2.5 3B/7B/14B and Llama 3/3.2 checkpoints, including FP16, AWQ, GPTQ, BNB, FP8, and SmoothQuant entries. Pull-only Hugging Face entries remain supported.
 
-2. **Dedicated CPU Embedding Engine**:
-   - Embeddings (`nomic-ai/nomic-embed-text-v1.5`) run on CPU via FastEmbed with zero GPU VRAM consumption.
-   - Auto-downloads model weights if unavailable.
-   - Embeddings are instantaneous (~10ms) and never trigger a vLLM model switch or interrupt running LLMs.
+## Installation
 
-3. **Master Model Catalog (`models.json`)**:
-   - Central source of truth on the GPU server for all model configurations.
-   - Rich metadata per model: `id`, `name` (clean UI-ready name), `type`, `size`, `quantization`, `local_or_pull`, `pull`, `enabled`, `default`, `advantages`, `disadvantages`, `good_for`, `path`, etc.
-   - **Dynamic Field Projection**: `GET /api/models?fields=id,name` returns only the requested fields, while omitting operational details (`pull`, `enabled`, `path`) to protect backend internals.
-   - Master defaults for LLM and embedding are defined in `models.json` with `"default": true`, requiring zero hardcoded names in code files.
-
----
-
-## Server Deployment Instructions
-
-### 1. Requirements on GPU Server
-- Python 3.10+
-- NVIDIA CUDA 12.1+ and drivers
-- `vllm >= 0.4.0` installed in the server environment
-
-### 2. Setup Virtual Environment
 ```bash
-git clone <your-repo-url> ekoi-llm-router
-cd ekoi-llm-router
-
 python3 -m venv .venv
 source .venv/bin/activate
-
 pip install -r requirements.txt
-pip install vllm
+pip install -e .
+cp .env.example .env
+MOCK_MODE=true python main.py
 ```
 
-### 3. Environment Variables (Optional overrides)
-Create a `.env` file or export environment variables:
-```bash
-ROUTER_HOST=0.0.0.0
-ROUTER_PORT=8080
-VLLM_INTERNAL_PORT=8001
-IDLE_UNLOAD_TIMEOUT=300
-EMBEDDING_MODEL_ID=nomic-ai/nomic-embed-text-v1.5
-```
+For GPU serving, install the NVIDIA driver/CUDA runtime and SGLang, then set `MOCK_MODE=false`.
 
-### 4. Running the Router
-#### Direct execution:
 ```bash
+pip install "sglang>=0.5.0"
+nvidia-smi
 python main.py
 ```
 
-#### Production Systemd Service (`/etc/systemd/system/ekoi-llm-router.service`):
-```ini
-[Unit]
-Description=EKOI vLLM Model Router
-After=network.target
+## Docker Compose
 
-[Service]
-Type=simple
-User=ror-technologies
-WorkingDirectory=/home/ror-technologies/ekoi-llm-router
-ExecStart=/home/ror-technologies/ekoi-llm-router/.venv/bin/python main.py
-Restart=always
-RestartSec=5
-Environment=ROUTER_PORT=8080
-Environment=PATH=/home/ror-technologies/ekoi-llm-router/.venv/bin:/usr/local/cuda/bin:/usr/bin
-
-[Install]
-WantedBy=multi-user.target
-```
-Enable and start:
 ```bash
-sudo systemctl daemon-reload
-sudo systemctl enable --now ekoi-llm-router
+docker compose up --build -d
+docker compose logs -f router
 ```
 
----
+The Compose file uses NVIDIA device reservation and mounts the existing local checkpoint directories. Update those mounts if the catalog paths differ on your server.
 
-## API Examples
+## Routing
 
-### 1. Ollama Chat Format (`/chat` or `/api/chat`)
+Explicit:
+
 ```bash
-curl -X POST http://localhost:8080/chat \
-  -H "Content-Type: application/json" \
-  -d '{
-    "model": "Qwen2.5-7B-Instruct_INT4_AWQ",
-    "messages": [
-      {"role": "user", "content": "Explain quantum computing in one sentence."}
-    ],
-    "stream": false
-  }'
+curl -X POST localhost:8080/v1/chat/completions -H 'Content-Type: application/json' -d '{"model":"Qwen2.5-7B-Instruct_INT4_AWQ","messages":[{"role":"user","content":"Explain KV caching"}],"stream":false}'
 ```
 
-### 2. Ollama Embeddings (`/api/embeddings`)
+Automatic:
+
 ```bash
-curl -X POST http://localhost:8080/api/embeddings \
-  -H "Content-Type: application/json" \
-  -d '{
-    "model": "nomic-ai/nomic-embed-text-v1.5",
-    "prompt": "Hello world"
-  }'
+curl -X POST localhost:8080/v1/chat/completions -H 'Content-Type: application/json' -d '{"model":"auto","task_type":"complex technical reasoning","max_tokens":512,"messages":[{"role":"user","content":"Design a distributed scheduler"}]}'
 ```
 
-### 3. List Registered Models (`/api/models`)
-```bash
-curl http://localhost:8080/api/models
-```
+## Operations
 
-### 4. OpenAI Chat Completions (`/v1/chat/completions`)
-```bash
-curl -X POST http://localhost:8080/v1/chat/completions \
-  -H "Content-Type: application/json" \
-  -d '{
-    "model": "Qwen2.5-7B-Instruct_INT4_AWQ",
-    "messages": [
-      {"role": "user", "content": "Hello!"}
-    ]
-  }'
-```
+- `GET /models`
+- `GET /models/loaded`
+- `GET /gpu/status`
+- `GET /scheduler/status`
+- `POST /models/load {"model":"..."}`
+- `POST /models/unload {"model":"..."}`
+- `POST /models/pin {"model":"..."}`
+- `POST /models/unpin {"model":"..."}`
+- `GET /metrics`
 
-### 5. Health & Telemetry (`/health`)
-```bash
-curl http://localhost:8080/health
-```
+## Key environment variables
+
+See `.env.example`. `GPU_MEMORY_BUDGET_MB` and `GPU_MEMORY_SAFETY_MB` constrain worker admission using NVML readings and the SGLang static-pool estimate. `MAX_LOADING_WORKERS` serializes cold loads. With `LRU_UNLOAD_ENABLED=true` (default), admission unloads the least-recently-used idle, unpinned worker only when a new worker's estimated VRAM reservation does not fit. Requests queue when every possible victim is active or pinned. Set it to `false` to preserve current residents and reject/queue loads that cannot fit. Workers with active requests or pins are never evicted.
+
+## Quantization compatibility
+
+Quantization flags are catalog-declared and passed directly to SGLang. Safetensors checkpoints are never converted to GGUF. Unsupported checkpoint/backend combinations fail worker startup gracefully and remain visible through scheduler status and worker logs. NVML observes actual resident memory after startup; catalog estimates are used only for admission before the first load.

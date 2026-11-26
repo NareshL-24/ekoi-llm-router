@@ -38,3 +38,4 @@ ENV/
 # Environment variables
 .env
 .env.local
+/output

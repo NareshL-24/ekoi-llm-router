@@ -15,7 +15,13 @@ class Settings:
     HOST: str = os.getenv("ROUTER_HOST", "0.0.0.0")
     PORT: int = int(os.getenv("ROUTER_PORT", "8080"))
 
-    # Internal vLLM server
+    # SGLang workers
+    SGLANG_HOST: str = os.getenv("SGLANG_HOST", "127.0.0.1")
+    SGLANG_PORT_START: int = int(os.getenv("SGLANG_PORT_START", "30000"))
+    SGLANG_STARTUP_TIMEOUT: int = int(os.getenv("SGLANG_STARTUP_TIMEOUT", "180"))
+    SGLANG_MEM_FRACTION_STATIC: float = float(os.getenv("SGLANG_MEM_FRACTION_STATIC", "0.18"))
+
+    # Legacy vLLM variables remain for migration compatibility
     VLLM_INTERNAL_HOST: str = os.getenv("VLLM_INTERNAL_HOST", "127.0.0.1")
     VLLM_INTERNAL_PORT: int = int(os.getenv("VLLM_INTERNAL_PORT", "8001"))
     VLLM_STARTUP_TIMEOUT: int = int(os.getenv("VLLM_STARTUP_TIMEOUT", "180"))
@@ -27,12 +33,18 @@ class Settings:
     # Dedicated single embedding model on CPU
     EMBEDDING_MODEL_ID: str = os.getenv("EMBEDDING_MODEL_ID", "nomic-ai/nomic-embed-text-v1.5")
 
-    # Scheduler policies
-    # 0 = keep loaded permanently (no unload). Default: 300s (5 minutes)
+    # VRAM and scheduling
+    GPU_MEMORY_BUDGET_MB: int = int(os.getenv("GPU_MEMORY_BUDGET_MB", "30000"))
+    GPU_MEMORY_SAFETY_MB: int = int(os.getenv("GPU_MEMORY_SAFETY_MB", "1024"))
+    MAX_LOADING_WORKERS: int = int(os.getenv("MAX_LOADING_WORKERS", "1"))
+    QUEUE_TIMEOUT_SECONDS: float = float(os.getenv("QUEUE_TIMEOUT_SECONDS", "300"))
     IDLE_UNLOAD_TIMEOUT: int = int(os.getenv("IDLE_UNLOAD_TIMEOUT", "300"))
-    
+    LRU_UNLOAD_ENABLED: bool = os.getenv("LRU_UNLOAD_ENABLED", "true").lower() in ("true", "1", "yes")
+    PIN_MODELS_ON_START: bool = os.getenv("PIN_MODELS_ON_START", "false").lower() in ("true", "1", "yes")
+
     # Mock / Emulation mode (for non-GPU local testing without spawning vLLM)
     MOCK_MODE: bool = os.getenv("MOCK_MODE", "false").lower() in ("true", "1", "yes")
+    REDIS_URL: str = os.getenv("REDIS_URL", "")
 
     # CORS
     CORS_ORIGINS: List[str] = field(

@@ -83,6 +83,16 @@ class ModelEntry:
         # Default clean public response
         return {k: full_dict[k] for k in PUBLIC_DEFAULT_FIELDS if k in full_dict}
 
+    def estimated_weight_mb(self) -> int:
+        """Conservative first-load estimate; actual NVML usage is preferred after startup."""
+        size_gb = {"1B": 1.5, "3B": 3.0, "7B": 7.0, "8B": 8.0, "14B": 14.0}.get(self.size, 7.0)
+        quant = (self.quantization or "").upper()
+        if any(k in quant for k in ("INT4", "AWQ", "GPTQ 4", "BNB 4")):
+            size_gb *= 0.58
+        elif any(k in quant for k in ("INT8", "FP8", "GPTQ 8", "BNB 8", "SMOOTHQUANT")):
+            size_gb *= 0.72
+        return int(size_gb * 1024)
+
 
 class ModelRegistry:
     def __init__(self, json_path: Path = MODELS_JSON_PATH):
@@ -205,7 +215,15 @@ def resolve_vllm_command(model_entry: ModelEntry, port: Optional[int] = None) ->
     venv_bin = Path(sys.executable).parent
     venv_vllm = venv_bin / ("vllm.exe" if sys.platform == "win32" else "vllm")
 
-    if venv_vllm.exists():
+    if sys.platform == "linux":
+        cmd = [
+            sys.executable,
+            "-m",
+            "vllm.entrypoints.openai.api_server",
+            "--model",
+            model_entry.path,
+        ]
+    elif venv_vllm.exists():
         cmd = [str(venv_vllm), "serve", model_entry.path]
     elif shutil.which("vllm"):
         cmd = [shutil.which("vllm"), "serve", model_entry.path]
@@ -249,4 +267,53 @@ def resolve_vllm_command(model_entry: ModelEntry, port: Optional[int] = None) ->
     if model_entry.extra_args:
         cmd.extend(model_entry.extra_args)
 
+    return cmd
+
+
+def estimate_sglang_memory_fraction(model_entry: ModelEntry) -> float:
+    """Estimate the worker's static VRAM pool fraction for admission control."""
+    min_static_fraction = 0.21 if model_entry.id == "meta-llama__Llama-3.2-3B-Instruct-AWQ" else 0.17
+    return min(
+        0.90,
+        max(
+            min_static_fraction,
+            1.60 * (model_entry.estimated_weight_mb() + settings.GPU_MEMORY_SAFETY_MB) / settings.GPU_MEMORY_BUDGET_MB,
+        ),
+    )
+
+
+def resolve_sglang_command(model_entry: ModelEntry, port: Optional[int] = None) -> List[str]:
+    """Generate the standard SGLang OpenAI-compatible launch command."""
+    cmd = [
+        sys.executable,
+        "-m",
+        "sglang.launch_server",
+        "--model-path",
+        model_entry.path,
+        "--host",
+        settings.SGLANG_HOST,
+        "--port",
+        str(port or settings.SGLANG_PORT_START),
+        "--served-model-name",
+        model_entry.id,
+        "--mem-fraction-static",
+        str(estimate_sglang_memory_fraction(model_entry)),
+        "--attention-backend",
+        "triton",
+        "--sampling-backend",
+        "pytorch",
+        "--disable-cuda-graph",
+        "--enable-metrics",
+    ]
+
+    if model_entry.quantization_flag:
+        quantization = "awq_marlin" if model_entry.quantization_flag == "awq" else model_entry.quantization_flag
+        cmd.extend(["--quantization", quantization])
+    dtype = model_entry.dtype
+    if model_entry.quantization_flag in {"awq", "gptq"} and not dtype:
+        dtype = "float16"
+    if dtype:
+        cmd.extend(["--dtype", dtype])
+    if model_entry.extra_args:
+        cmd.extend(model_entry.extra_args)
     return cmd

@@ -10,7 +10,7 @@ import time
 from typing import List, Optional
 
 from fastapi import APIRouter, HTTPException, Query
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, PlainTextResponse
 
 from models_catalog import get_default_model, list_models, registry
 from scheduler import scheduler
@@ -128,21 +128,103 @@ async def health_check():
     )
 
 
-@router.post("/api/models/unload")
-@router.post("/unload")
-async def unload_model():
-    """Immediately unload current active model and release GPU VRAM."""
-    current = scheduler.active_model
-    if not current and not vllm_controller.is_running:
-        return JSONResponse({
-            "status": "no_active_model",
-            "message": "No model currently loaded in GPU VRAM.",
-            "gpu": get_gpu_memory_info(),
-        })
+@router.get("/models/loaded")
+async def loaded_models():
+    status = scheduler.get_status()
+    return JSONResponse({"models": status["loaded_models"], "workers": status["workers"]})
 
-    await scheduler.unload()
-    return JSONResponse({
-        "status": "unloaded",
-        "unloaded_model": current,
-        "gpu": get_gpu_memory_info(),
-    })
+
+@router.get("/gpu/status")
+async def gpu_status():
+    from sglang_controller import sglang_controller, get_gpu_memory_info
+
+    gpu = get_gpu_memory_info()
+    gpu["reserved_mb"] = sum(sglang_controller.reserved_mb.values())
+    return JSONResponse(gpu)
+
+
+@router.get("/scheduler/status")
+async def scheduler_status():
+    return JSONResponse(scheduler.get_status())
+
+
+@router.post("/models/load")
+async def load_model(payload: dict):
+    model_id = payload.get("model") or payload.get("model_id")
+    from models_catalog import get_model
+
+    model = get_model(model_id)
+    if not model:
+        raise HTTPException(status_code=404, detail="Model not found")
+    from sglang_controller import sglang_controller
+
+    eviction_count_before = len(sglang_controller.evictions)
+    success = await sglang_controller.load(model)
+    if not success:
+        detail = sglang_controller.last_errors.get(model_id, "SGLang worker failed to load")
+        raise HTTPException(status_code=503, detail=detail)
+    await scheduler.pump_queue()
+    evicted_models = [entry["model_id"] for entry in sglang_controller.evictions[eviction_count_before:]]
+    return JSONResponse({"status": "loaded", "model": model_id, "evicted_models": evicted_models})
+
+
+@router.post("/models/unload")
+async def unload_model_by_id(payload: dict):
+    model_id = payload.get("model") or payload.get("model_id")
+    if not model_id:
+        raise HTTPException(status_code=422, detail="model or model_id is required")
+    success = await scheduler.unload(model_id)
+    if not success:
+        raise HTTPException(status_code=409, detail="Model is pinned or has active requests")
+    return JSONResponse({"status": "unloaded", "model": model_id})
+
+
+@router.post("/models/pin")
+async def pin_model(payload: dict):
+    model_id = payload.get("model") or payload.get("model_id")
+    await scheduler.pin(model_id)
+    return JSONResponse({"status": "pinned", "model": model_id})
+
+
+@router.post("/models/unpin")
+async def unpin_model(payload: dict):
+    model_id = payload.get("model") or payload.get("model_id")
+    await scheduler.unpin(model_id)
+    return JSONResponse({"status": "unpinned", "model": model_id})
+
+
+@router.get("/metrics")
+async def metrics():
+    status = scheduler.get_status()
+    gpu = status["gpu"]
+    lines = [
+        "# HELP ekoi_active_requests Active chat requests",
+        "# TYPE ekoi_active_requests gauge",
+        f"ekoi_active_requests {status['active_requests']}",
+        "# HELP ekoi_queued_requests Requests waiting for VRAM or a worker",
+        "# TYPE ekoi_queued_requests gauge",
+        f"ekoi_queued_requests {status['queued_requests']}",
+        "# HELP ekoi_loaded_models Resident SGLang worker count",
+        "# TYPE ekoi_loaded_models gauge",
+        f"ekoi_loaded_models {len(status['loaded_models'])}",
+        "# HELP ekoi_reserved_vram_mb Reserved VRAM budget",
+        "# TYPE ekoi_reserved_vram_mb gauge",
+        f"ekoi_reserved_vram_mb {status['reserved_mb']}",
+    ]
+    if gpu.get("available"):
+        lines.extend([
+            "# HELP ekoi_gpu_vram_total_mb Total GPU VRAM",
+            "# TYPE ekoi_gpu_vram_total_mb gauge",
+            f"ekoi_gpu_vram_total_mb {gpu['total_mb']}",
+            "# HELP ekoi_gpu_vram_used_mb Used GPU VRAM",
+            "# TYPE ekoi_gpu_vram_used_mb gauge",
+            f"ekoi_gpu_vram_used_mb {gpu['used_mb']}",
+            "# HELP ekoi_gpu_utilization_percent GPU compute utilization",
+            "# TYPE ekoi_gpu_utilization_percent gauge",
+            f"ekoi_gpu_utilization_percent {gpu.get('utilization_pct', 0)}",
+        ])
+    for model_id, worker in status["workers"].items():
+        safe = model_id.replace("\\", "_").replace('"', "_").replace("/", "_")
+        lines.append(f'ekoi_model_active_requests{{model="{safe}"}} {worker["active_requests"]}')
+        lines.append(f'ekoi_model_weight_vram_mb{{model="{safe}"}} {worker["weight_mb"]}')
+    return PlainTextResponse("\n".join(lines) + "\n", media_type="text/plain; version=0.0.4")

@@ -47,6 +47,9 @@ async def lifespan(app: FastAPI):
 
     logger.info("Shutting down ekoi-llm-router...")
     await vllm_controller.stop()
+    from sglang_controller import sglang_controller
+
+    await sglang_controller.stop_all()
     logger.info("Shutdown complete.")
 
 

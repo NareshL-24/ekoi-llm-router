@@ -3,9 +3,11 @@ Unit tests for ekoi-llm-router models.json catalog, field projection, and comman
 Runs without GPU or vLLM dependency.
 """
 
+import asyncio
 import os
 import sys
 from pathlib import Path
+from unittest.mock import Mock, patch
 import unittest
 
 # Ensure router directory is on path
@@ -19,6 +21,7 @@ from models_catalog import get_default_model, get_model, list_models, registry, 
 from embedding_service import embedding_service
 from config import settings
 from vllm_controller import _should_suppress_vllm_log, find_available_port, is_port_in_use, vllm_controller
+from sglang_controller import SGLangController, Worker
 
 
 class TestModelsCatalog(unittest.TestCase):
@@ -102,6 +105,46 @@ class TestModelsCatalog(unittest.TestCase):
         self.assertTrue(_should_suppress_vllm_log("Engine 000: Avg prompt throughput: 0.0 tokens/s, Avg generation throughput: 0.0 tokens/s, Running: 0 reqs"))
         self.assertFalse(_should_suppress_vllm_log("Application startup complete."))
         self.assertFalse(_should_suppress_vllm_log("Starting vLLM server on http://127.0.0.1:8002"))
+
+
+class TestSGLangLRU(unittest.TestCase):
+    def test_selects_oldest_idle_unpinned_worker(self):
+        controller = SGLangController()
+        controller.workers = {
+            "oldest": Worker("oldest", 30001, last_used_at=1),
+            "newer": Worker("newer", 30002, last_used_at=2),
+            "active": Worker("active", 30003, last_used_at=0, active_requests=1),
+            "pinned": Worker("pinned", 30004, last_used_at=0, pinned=True),
+        }
+
+        self.assertEqual(controller.select_lru_victim(), "oldest")
+        self.assertEqual(controller.select_lru_victim(exclude={"oldest"}), "newer")
+
+    def test_has_no_victim_when_all_workers_are_protected(self):
+        controller = SGLangController()
+        controller.workers = {
+            "active": Worker("active", 30001, active_requests=1),
+            "pinned": Worker("pinned", 30002, pinned=True),
+        }
+
+        self.assertIsNone(controller.select_lru_victim())
+
+    def test_mock_load_evicts_lru_worker_when_reservation_needs_space(self):
+        controller = SGLangController()
+        controller.workers["old"] = Worker("old", 30001, last_used_at=1)
+        controller.reserved_mb["old"] = 100
+        model = get_model("Qwen2.5-3B-Instruct_INT4_AWQ")
+        available = Mock(side_effect=[0, 0, 1000, 1000])
+
+        with patch.object(controller, "estimate_worker_memory_mb", return_value=100), \
+             patch.object(controller, "available_resident_mb", available), \
+             patch.object(controller, "_available_port", return_value=30002):
+            loaded = asyncio.run(controller.load(model))
+
+        self.assertTrue(loaded)
+        self.assertNotIn("old", controller.workers)
+        self.assertIn(model.id, controller.workers)
+        self.assertEqual(controller.evictions[0]["model_id"], "old")
 
 
 if __name__ == "__main__":

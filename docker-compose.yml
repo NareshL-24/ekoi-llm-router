@@ -1,0 +1,27 @@
+services:
+  router:
+    build: .
+    network_mode: host
+    volumes:
+      - ./:/app
+      - /home/ror-technologies/Quantization/models:/models/qwen:ro
+      - /home/ror-technologies/IT-helpdesk-agent/quantized_models:/models/llama:ro
+    environment:
+      ROUTER_HOST: 0.0.0.0
+      ROUTER_PORT: 8080
+      SGLANG_HOST: 127.0.0.1
+      SGLANG_PORT_START: 30000
+      GPU_MEMORY_BUDGET_MB: 30000
+      GPU_MEMORY_SAFETY_MB: 1024
+      MAX_LOADING_WORKERS: 1
+      QUEUE_TIMEOUT_SECONDS: 300
+      IDLE_UNLOAD_TIMEOUT: 300
+      LRU_UNLOAD_ENABLED: true
+      MOCK_MODE: false
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]

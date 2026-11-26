@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "ekoi-llm-router"
 version = "0.1.0"
-description = "Lightweight sequential vLLM model orchestrator with Ollama and OpenAI API compatibility"
+description = "VRAM-aware parallel SGLang model orchestrator with OpenAI-compatible routing"
 authors = [
     {name = "ROR Technologies"}
 ]
