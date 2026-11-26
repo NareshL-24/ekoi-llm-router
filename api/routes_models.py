@@ -159,17 +159,22 @@ async def load_model(payload: dict):
     from sglang_controller import sglang_controller
 
     eviction_count_before = len(sglang_controller.evictions)
-    success = await sglang_controller.load(model)
+    try:
+        success = await sglang_controller.load(model)
+    finally:
+        await scheduler.pump_queue()
     if not success:
         detail = sglang_controller.last_errors.get(model_id, "SGLang worker failed to load")
         raise HTTPException(status_code=503, detail=detail)
-    await scheduler.pump_queue()
     evicted_models = [entry["model_id"] for entry in sglang_controller.evictions[eviction_count_before:]]
     return JSONResponse({"status": "loaded", "model": model_id, "evicted_models": evicted_models})
 
 
 @router.post("/models/unload")
 async def unload_model_by_id(payload: dict):
+    if payload.get("all"):
+        await scheduler.unload(None)
+        return JSONResponse({"status": "unloaded", "model": "all_idle"})
     model_id = payload.get("model") or payload.get("model_id")
     if not model_id:
         raise HTTPException(status_code=422, detail="model or model_id is required")

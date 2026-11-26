@@ -31,7 +31,7 @@ class QueuedRequest:
 
 
 class ParallelScheduler:
-    """Admission-controlled, multi-worker scheduler. Keeps workers resident."""
+    """Admission-controlled, multi-worker scheduler with idle auto-unloading and LRU VRAM eviction."""
 
     def __init__(self):
         self._queue: List[QueuedRequest] = []
@@ -40,6 +40,10 @@ class ParallelScheduler:
         self._pinned: set[str] = set()
         self._last_used: Dict[str, float] = {}
         self._total_tokens: int = 0
+        sglang_controller.set_on_worker_unloaded(self._handle_worker_unloaded)
+
+    async def _handle_worker_unloaded(self, model_id: str) -> None:
+        await self._pump_queue()
 
     @property
     def active_request_count(self) -> int:
@@ -123,6 +127,7 @@ class ParallelScheduler:
                 else:
                     await sglang_controller.acquire_worker(model.id)
                 self._active[model.id] = self._active.get(model.id, 0) + 1
+                self._last_used[model.id] = time.time()
                 return model.id
 
             if sglang_controller.is_loaded(model.id):
@@ -160,18 +165,32 @@ class ParallelScheduler:
 
     async def _pump_queue(self):
         async with self._lock:
-            if not self._queue:
+            q = None
+            while self._queue:
+                self._queue.sort(key=lambda item: (-item.priority, item.enqueued_at))
+                candidate = self._queue.pop(0)
+                if not candidate.future.done():
+                    q = candidate
+                    break
+            if q is None:
                 return
-            self._queue.sort(key=lambda q: (-q.priority, q.enqueued_at))
-            q = self._queue.pop(0)
         model = get_model(q.model_id)
         if not model:
-            q.future.set_exception(ValueError("Unknown model")); return
+            if not q.future.done():
+                q.future.set_exception(ValueError("Unknown model"))
+            if self._queue:
+                asyncio.create_task(self._pump_queue())
+            return
+        seq_before = sglang_controller.state_seq
         if sglang_controller.is_loaded(model.id):
             acquired = await sglang_controller.acquire_worker(model.id)
             if not acquired:
                 async with self._lock:
-                    self._queue.insert(0, q)
+                    if not q.future.done():
+                        self._queue.insert(0, q)
+                    has_more = bool(self._queue)
+                if has_more and sglang_controller.state_seq != seq_before:
+                    asyncio.create_task(self._pump_queue())
                 return
         else:
             success = await sglang_controller.load(
@@ -185,15 +204,24 @@ class ParallelScheduler:
                 error = sglang_controller.last_errors.get(model.id, "Failed to start SGLang worker")
                 if "all resident workers are active or pinned" in error or "maximum concurrent model-loading operations" in error:
                     async with self._lock:
-                        self._queue.insert(0, q)
+                        if not q.future.done():
+                            self._queue.insert(0, q)
+                        has_more = bool(self._queue)
+                    if has_more and sglang_controller.state_seq != seq_before:
+                        asyncio.create_task(self._pump_queue())
                     return
-                q.future.set_exception(RuntimeError(error))
+                if not q.future.done():
+                    q.future.set_exception(RuntimeError(error))
+                if self._queue:
+                    asyncio.create_task(self._pump_queue())
                 return
         async with self._lock:
             if q.future.done():
                 worker = sglang_controller.workers.get(model.id)
                 if worker:
                     await sglang_controller.release_worker(model.id, worker.active_requests - 1)
+                if self._queue:
+                    asyncio.create_task(self._pump_queue())
                 return
             self._active[model.id] = self._active.get(model.id, 0) + 1
             self._last_used[model.id] = time.time()
@@ -233,10 +261,19 @@ class ParallelScheduler:
         gpu = get_gpu_memory_info()
         workers = {}
         reserved = 0
+        now = time.time()
+        idle_timeout = settings.IDLE_UNLOAD_TIMEOUT
         for mid, w in sglang_controller.workers.items():
             reserved += sglang_controller.reserved_mb.get(mid, w.weight_mb)
+            loaded = sglang_controller.is_loaded(mid)
+            idle_seconds = round(max(0.0, now - w.last_used_at), 1) if w.active_requests == 0 else 0.0
+            idle_unload_in = (
+                max(0, int(idle_timeout - (now - w.last_used_at)))
+                if idle_timeout > 0 and loaded and w.active_requests == 0 and not w.pinned
+                else None
+            )
             workers[mid] = {
-                "loaded": sglang_controller.is_loaded(mid),
+                "loaded": loaded,
                 "port": w.port,
                 "active_requests": w.active_requests,
                 "weight_mb": w.weight_mb,
@@ -244,6 +281,8 @@ class ParallelScheduler:
                 "pinned": w.pinned,
                 "unloading": w.unloading,
                 "last_used_at": w.last_used_at,
+                "idle_seconds": idle_seconds,
+                "idle_unload_in_seconds": idle_unload_in,
             }
         return {
             "mode": "parallel",
@@ -256,6 +295,7 @@ class ParallelScheduler:
             "workers": workers,
             "gpu": gpu,
             "queue_timeout_seconds": settings.QUEUE_TIMEOUT_SECONDS,
+            "idle_unload_timeout_seconds": settings.IDLE_UNLOAD_TIMEOUT,
             "lru_unload_enabled": settings.LRU_UNLOAD_ENABLED,
             "recent_evictions": sglang_controller.evictions[-20:],
         }

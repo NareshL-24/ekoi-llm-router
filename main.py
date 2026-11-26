@@ -33,6 +33,7 @@ async def lifespan(app: FastAPI):
     logger.info("   Starting ekoi-llm-router (port %d)", settings.PORT)
     logger.info("   Default LLM: %s", def_llm.id if def_llm else "None")
     logger.info("   Single Dedicated Embedder: %s", settings.EMBEDDING_MODEL_ID)
+    logger.info("   Idle Unload Timeout: %ss | LRU Eviction: %s", settings.IDLE_UNLOAD_TIMEOUT, settings.LRU_UNLOAD_ENABLED)
     logger.info("   Mock Mode: %s", settings.MOCK_MODE)
     logger.info("==================================================")
 
@@ -56,7 +57,7 @@ async def lifespan(app: FastAPI):
 def create_app() -> FastAPI:
     app = FastAPI(
         title="ekoi-llm-router",
-        description="Sequential vLLM Model Orchestrator with Ollama & OpenAI API compatibility",
+        description="VRAM-aware Parallel SGLang Model Orchestrator with Ollama & OpenAI API compatibility",
         version="0.1.0",
         lifespan=lifespan,
     )

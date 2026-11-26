@@ -5,9 +5,10 @@ Runs without GPU or vLLM dependency.
 
 import asyncio
 import os
+import signal
 import sys
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import AsyncMock, Mock, patch
 import unittest
 
 # Ensure router directory is on path
@@ -21,7 +22,8 @@ from models_catalog import get_default_model, get_model, list_models, registry, 
 from embedding_service import embedding_service
 from config import settings
 from vllm_controller import _should_suppress_vllm_log, find_available_port, is_port_in_use, vllm_controller
-from sglang_controller import SGLangController, Worker
+from sglang_controller import SGLangController, Worker, sglang_controller
+from scheduler import ParallelScheduler
 
 
 class TestModelsCatalog(unittest.TestCase):
@@ -145,6 +147,118 @@ class TestSGLangLRU(unittest.TestCase):
         self.assertNotIn("old", controller.workers)
         self.assertIn(model.id, controller.workers)
         self.assertEqual(controller.evictions[0]["model_id"], "old")
+        self.assertEqual(controller.evictions[0]["reason"], "lru_eviction")
+
+    def test_idle_timeout_unloads_worker_after_chat_completes(self):
+        async def scenario():
+            unloaded_events = []
+            controller = SGLangController(
+                idle_timeout_seconds=0.05,
+                on_worker_unloaded=lambda mid: unloaded_events.append(mid),
+            )
+            model = get_model("Qwen2.5-3B-Instruct_INT4_AWQ")
+            with patch.object(controller, "estimate_worker_memory_mb", return_value=100), \
+                 patch.object(controller, "available_resident_mb", return_value=10000), \
+                 patch.object(controller, "_available_port", return_value=30001):
+                loaded = await controller.load(model, reserve_active=True)
+                self.assertTrue(loaded)
+                self.assertEqual(controller.workers[model.id].active_requests, 1)
+
+                # Still active: should not unload while request is running
+                await asyncio.sleep(0.08)
+                self.assertTrue(controller.is_loaded(model.id))
+
+                # Complete chat request -> active_requests=0 -> triggers idle timer
+                await controller.release_worker(model.id, 0)
+                await asyncio.sleep(0.12)
+
+            self.assertFalse(controller.is_loaded(model.id))
+            self.assertNotIn(model.id, controller.workers)
+            self.assertEqual(unloaded_events, [model.id])
+            self.assertEqual(controller.evictions[-1]["reason"], "idle_timeout")
+
+        asyncio.run(scenario())
+
+    def test_idle_timer_resets_when_new_request_arrives_and_respects_pin(self):
+        async def scenario():
+            controller = SGLangController(idle_timeout_seconds=0.08)
+            model = get_model("Qwen2.5-3B-Instruct_INT4_AWQ")
+            with patch.object(controller, "estimate_worker_memory_mb", return_value=100), \
+                 patch.object(controller, "available_resident_mb", return_value=10000), \
+                 patch.object(controller, "_available_port", return_value=30001):
+                await controller.load(model, reserve_active=False)
+                await asyncio.sleep(0.03)
+                # New request arrives before timeout -> cancels idle timer
+                self.assertTrue(await controller.acquire_worker(model.id))
+                await asyncio.sleep(0.08)
+                self.assertTrue(controller.is_loaded(model.id))
+
+                # Pinning prevents idle unload after release
+                await controller.set_pinned(model.id, True)
+                await controller.release_worker(model.id, 0)
+                await asyncio.sleep(0.12)
+                self.assertTrue(controller.is_loaded(model.id))
+
+                # Unpinning schedules idle unload and clears worker
+                await controller.set_pinned(model.id, False)
+                await asyncio.sleep(0.12)
+                self.assertFalse(controller.is_loaded(model.id))
+
+        asyncio.run(scenario())
+
+    def test_unload_kills_sglang_process_group_immediately(self):
+        async def scenario():
+            controller = SGLangController()
+            fake_proc = Mock()
+            fake_proc.pid = 424242
+            fake_proc.returncode = None
+            fake_proc.wait = AsyncMock(return_value=-9)
+            controller.workers["m1"] = Worker("m1", 30001, process=fake_proc)
+            controller.reserved_mb["m1"] = 500
+
+            with patch.object(settings, "MOCK_MODE", False), \
+                 patch("sglang_controller.os.getpgid", return_value=424242) as mock_getpgid, \
+                 patch("sglang_controller.os.killpg") as mock_killpg:
+                unloaded = await controller.unload("m1", reason="manual")
+
+            self.assertTrue(unloaded)
+            mock_getpgid.assert_called_once_with(424242)
+            mock_killpg.assert_called_once_with(424242, signal.SIGKILL)
+            fake_proc.wait.assert_awaited_once()
+            self.assertNotIn("m1", controller.workers)
+            self.assertNotIn("m1", controller.reserved_mb)
+
+        asyncio.run(scenario())
+
+    def test_parallel_scheduler_preempts_idle_model_and_reports_idle_status(self):
+        async def scenario():
+            sched = ParallelScheduler()
+            m1 = "Qwen2.5-3B-Instruct_INT4_AWQ"
+            m2 = "Qwen2.5-7B-Instruct_INT4_AWQ"
+            with patch.object(settings, "GPU_MEMORY_BUDGET_MB", 150), \
+                 patch.object(settings, "IDLE_UNLOAD_TIMEOUT", 300), \
+                 patch.object(sglang_controller, "estimate_worker_memory_mb", return_value=100), \
+                 patch("sglang_controller.get_gpu_memory_info", return_value={"available": False}):
+                try:
+                    acquired1 = await sched.acquire_slot(m1)
+                    self.assertEqual(acquired1, m1)
+                    await sched.release_slot(m1)
+
+                    status = sched.get_status()
+                    self.assertEqual(status["idle_unload_timeout_seconds"], 300)
+                    self.assertIn(m1, status["workers"])
+                    self.assertIsNotNone(status["workers"][m1]["idle_unload_in_seconds"])
+
+                    # Requesting m2 when budget (150) cannot hold both (100+100) preempts idle m1 immediately
+                    acquired2 = await sched.acquire_slot(m2)
+                    self.assertEqual(acquired2, m2)
+                    self.assertNotIn(m1, sglang_controller.workers)
+                    self.assertIn(m2, sglang_controller.workers)
+                    await sched.release_slot(m2)
+                finally:
+                    await sglang_controller.stop_all()
+
+        asyncio.run(scenario())
 
 
 if __name__ == "__main__":

@@ -4,12 +4,14 @@ VRAM-aware, multi-model SGLang inference gateway for local Safetensors checkpoin
 
 ## Architecture
 
-- Independent SGLang worker process per resident model
+- Independent SGLang worker process tree (`start_new_session=True`) per resident model
 - Concurrent generation across different models
 - Prompt/max-output KV-cache admission estimates
 - Real NVML GPU memory and utilization monitoring
 - Automatic task-based routing or explicit `model` selection
-- Priority queues, configurable queue timeout, pinned workers, optional LRU unloading
+- Priority queues, configurable queue timeout, pinned workers
+- **Automatic idle unloading (`IDLE_UNLOAD_TIMEOUT=300`):** Unpinned workers automatically unload after 5 minutes of inactivity once chat/inference completes
+- **Immediate preemption & process-tree kill:** When another model is requested and VRAM is constrained (or on manual/idle unload), idle workers are immediately killed via `os.killpg(..., SIGKILL)` to terminate the SGLang launcher and child GPU processes and reclaim VRAM right away
 - OpenAI-compatible `/v1/chat/completions`, streaming included
 - Ollama-compatible `/chat` and `/api/chat`
 
@@ -64,16 +66,24 @@ curl -X POST localhost:8080/v1/chat/completions -H 'Content-Type: application/js
 - `GET /models`
 - `GET /models/loaded`
 - `GET /gpu/status`
-- `GET /scheduler/status`
+- `GET /scheduler/status` (includes `idle_unload_timeout_seconds`, per-worker `idle_seconds` and `idle_unload_in_seconds`, and eviction `reason`: `idle_timeout` or `lru_eviction`)
 - `POST /models/load {"model":"..."}`
-- `POST /models/unload {"model":"..."}`
+- `POST /models/unload {"model":"..."}` (or `{"all": true}` to immediately kill all idle, unpinned workers)
 - `POST /models/pin {"model":"..."}`
 - `POST /models/unpin {"model":"..."}`
 - `GET /metrics`
 
+## Worker Lifecycle & Dynamic Unloading
+
+Because each SGLang server instance hosts a single base model architecture in its own process tree, `ekoi-llm-router` manages dynamic unloading at the process level:
+
+1. **Idle Auto-Unloading (`IDLE_UNLOAD_TIMEOUT=300`):** After a chat completion (or `/models/load`) finishes and `active_requests` drops to `0`, a per-worker countdown starts. If no new request arrives within `300` seconds (5 minutes), the worker is automatically unloaded. Set `IDLE_UNLOAD_TIMEOUT=0` to disable idle auto-unloading.
+2. **Preemptive LRU Unloading (`LRU_UNLOAD_ENABLED=true`):** If another model is requested before the 5-minute idle window expires and free VRAM is insufficient for the new model's estimated reservation, the scheduler immediately evicts the least-recently-used idle, unpinned workers to free VRAM. Requests queue only when every resident worker is active or pinned.
+3. **Immediate Process-Group Kill:** Unloading sends `SIGKILL` to the entire worker process group (`start_new_session=True` + `os.killpg`), immediately terminating the SGLang HTTP server, scheduler, detokenizer, and CUDA worker processes without leaving orphaned GPU memory consumers.
+
 ## Key environment variables
 
-See `.env.example`. `GPU_MEMORY_BUDGET_MB` and `GPU_MEMORY_SAFETY_MB` constrain worker admission using NVML readings and the SGLang static-pool estimate. `MAX_LOADING_WORKERS` serializes cold loads. With `LRU_UNLOAD_ENABLED=true` (default), admission unloads the least-recently-used idle, unpinned worker only when a new worker's estimated VRAM reservation does not fit. Requests queue when every possible victim is active or pinned. Set it to `false` to preserve current residents and reject/queue loads that cannot fit. Workers with active requests or pins are never evicted.
+See `.env.example`. `GPU_MEMORY_BUDGET_MB` and `GPU_MEMORY_SAFETY_MB` constrain worker admission using NVML readings and the SGLang static-pool estimate. `MAX_LOADING_WORKERS` serializes cold loads. `IDLE_UNLOAD_TIMEOUT` (default `300` seconds) sets the maximum idle duration for unpinned workers after inference completes. `LRU_UNLOAD_ENABLED=true` (default) enables immediate eviction of idle workers when VRAM is needed for another model; set it to `false` to preserve current residents and reject/queue loads that cannot fit. Workers with active requests or pins are never evicted.
 
 ## Quantization compatibility
 
