@@ -260,6 +260,68 @@ class TestSGLangLRU(unittest.TestCase):
 
         asyncio.run(scenario())
 
+    def test_parallel_scheduler_serves_concurrent_same_model_warm_and_cold_race(self):
+        async def scenario():
+            sched = ParallelScheduler()
+            m1 = "Qwen2.5-7B-Instruct_INT4_AWQ"
+            with patch.object(settings, "MAX_LOADING_WORKERS", 2), \
+                 patch.object(settings, "GPU_MEMORY_BUDGET_MB", 10000), \
+                 patch.object(sglang_controller, "estimate_worker_memory_mb", return_value=100), \
+                 patch("sglang_controller.get_gpu_memory_info", return_value={"available": False}):
+                try:
+                    # Cold-start race: 2 concurrent requests to same unloaded model
+                    r1, r2 = await asyncio.gather(sched.acquire_slot(m1), sched.acquire_slot(m1))
+                    self.assertEqual((r1, r2), (m1, m1))
+                    self.assertEqual(len(sglang_controller.workers), 1)
+                    self.assertEqual(sglang_controller.workers[m1].active_requests, 2)
+                    await sched.release_slot(m1)
+                    await sched.release_slot(m1)
+                    self.assertEqual(sglang_controller.workers[m1].active_requests, 0)
+
+                    # Warm concurrent: 2 concurrent requests to same loaded model
+                    w1, w2 = await asyncio.gather(sched.acquire_slot(m1), sched.acquire_slot(m1))
+                    self.assertEqual((w1, w2), (m1, m1))
+                    self.assertEqual(sglang_controller.workers[m1].active_requests, 2)
+                    await sched.release_slot(m1)
+                    await sched.release_slot(m1)
+                finally:
+                    await sglang_controller.stop_all()
+
+        asyncio.run(scenario())
+
+    def test_parallel_scheduler_queues_when_active_then_preempts_when_idle(self):
+        async def scenario():
+            sched = ParallelScheduler()
+            m1 = "Qwen2.5-3B-Instruct_INT4_AWQ"
+            m2 = "Qwen2.5-7B-Instruct_INT4_AWQ"
+            with patch.object(settings, "GPU_MEMORY_BUDGET_MB", 150), \
+                 patch.object(settings, "IDLE_UNLOAD_TIMEOUT", 300), \
+                 patch.object(sglang_controller, "estimate_worker_memory_mb", return_value=100), \
+                 patch("sglang_controller.get_gpu_memory_info", return_value={"available": False}):
+                try:
+                    await sched.acquire_slot(m1)
+                    self.assertEqual(sglang_controller.workers[m1].active_requests, 1)
+
+                    # m1 is active, so m2 cannot evict it yet and must queue
+                    task_m2 = asyncio.create_task(sched.acquire_slot(m2, timeout=5.0))
+                    await asyncio.sleep(0.1)
+                    self.assertFalse(task_m2.done())
+                    self.assertIn(m1, sglang_controller.workers)
+
+                    # Releasing m1 makes it idle -> queued m2 wakes up, evicts m1, and loads
+                    await sched.release_slot(m1)
+                    result = await task_m2
+                    self.assertEqual(result, m2)
+                    self.assertNotIn(m1, sglang_controller.workers)
+                    self.assertIn(m2, sglang_controller.workers)
+                    self.assertEqual(sglang_controller.evictions[-1]["model_id"], m1)
+                    self.assertEqual(sglang_controller.evictions[-1]["reason"], "lru_eviction")
+                    await sched.release_slot(m2)
+                finally:
+                    await sglang_controller.stop_all()
+
+        asyncio.run(scenario())
+
 
 if __name__ == "__main__":
     unittest.main()

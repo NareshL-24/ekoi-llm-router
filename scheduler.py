@@ -113,23 +113,6 @@ class ParallelScheduler:
             raise ValueError(f"Model '{model_id}' is not registered or is not an LLM")
 
         async with self._lock:
-            if settings.MOCK_MODE:
-                if not sglang_controller.is_loaded(model.id):
-                    loaded = await sglang_controller.load(
-                        model,
-                        prompt_tokens,
-                        max_tokens,
-                        reserve_active=True,
-                        pinned=model.id in self._pinned,
-                    )
-                    if not loaded:
-                        raise RuntimeError(sglang_controller.last_errors.get(model.id, "Unable to load model"))
-                else:
-                    await sglang_controller.acquire_worker(model.id)
-                self._active[model.id] = self._active.get(model.id, 0) + 1
-                self._last_used[model.id] = time.time()
-                return model.id
-
             if sglang_controller.is_loaded(model.id):
                 if await sglang_controller.acquire_worker(model.id):
                     self._active[model.id] = self._active.get(model.id, 0) + 1
@@ -202,7 +185,11 @@ class ParallelScheduler:
             )
             if not success:
                 error = sglang_controller.last_errors.get(model.id, "Failed to start SGLang worker")
-                if "all resident workers are active or pinned" in error or "maximum concurrent model-loading operations" in error:
+                if (
+                    "all resident workers are active or pinned" in error
+                    or "maximum concurrent model-loading operations" in error
+                    or "is already loading" in error
+                ):
                     async with self._lock:
                         if not q.future.done():
                             self._queue.insert(0, q)

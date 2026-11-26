@@ -106,6 +106,16 @@ class SGLangController:
         wait_seconds = max(0.0, timeout if delay is None else delay)
         self._idle_tasks[model_id] = asyncio.create_task(self._idle_unload_loop(model_id, wait_seconds))
 
+    async def _wait_vram_reclaimed(self, before_free: int, victim_weight_mb: int, estimate_mb: Optional[int] = None) -> None:
+        if settings.MOCK_MODE or not get_gpu_memory_info().get("available"):
+            return
+        target_freed = before_free + max(64, int(victim_weight_mb * 0.5))
+        for _ in range(10):
+            avail_now = self.available_resident_mb()
+            if (estimate_mb is not None and estimate_mb <= avail_now) or avail_now >= target_freed:
+                break
+            await asyncio.sleep(0.05)
+
     async def _idle_unload_loop(self, model_id: str, wait_seconds: float) -> None:
         try:
             if wait_seconds > 0:
@@ -131,6 +141,7 @@ class SGLangController:
                 before_free = self.available_resident_mb()
                 unloaded = await self._unload_locked(model_id, reason="idle_timeout")
                 if unloaded:
+                    await self._wait_vram_reclaimed(before_free, w.weight_mb)
                     self.evictions.append({
                         "timestamp": time.time(),
                         "model_id": model_id,
@@ -227,6 +238,10 @@ class SGLangController:
                     self._schedule_idle_timer(model.id)
                 return True
 
+            if model.id in self.loading:
+                self.last_errors[model.id] = f"model '{model.id}' is already loading"
+                return False
+
             if len(self.loading) >= settings.MAX_LOADING_WORKERS:
                 self.last_errors[model.id] = "maximum concurrent model-loading operations reached"
                 return False
@@ -254,13 +269,7 @@ class SGLangController:
                 if not await self._unload_locked(victim_id, reason="lru_eviction"):
                     excluded.add(victim_id)
                     continue
-                if not settings.MOCK_MODE and get_gpu_memory_info().get("available"):
-                    target_freed = before_free + max(64, int(victim.weight_mb * 0.5))
-                    for _ in range(10):
-                        avail_now = self.available_resident_mb()
-                        if estimate_mb <= avail_now or avail_now >= target_freed:
-                            break
-                        await asyncio.sleep(0.05)
+                await self._wait_vram_reclaimed(before_free, victim.weight_mb, estimate_mb=estimate_mb)
                 self.evictions.append({
                     "timestamp": time.time(),
                     "model_id": victim_id,
